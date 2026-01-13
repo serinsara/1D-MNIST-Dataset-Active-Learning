@@ -1,0 +1,93 @@
+import torch, torch.nn as nn, torch.nn.functional as F
+from torch.utils.data import DataLoader, Subset
+from torchvision import datasets, transforms
+import numpy as np, matplotlib.pyplot as plt
+
+# ----- Config -----
+SEED=123; torch.manual_seed(SEED); np.random.seed(SEED)
+BATCH_SIZE=32; LR=1e-3; EPOCHS=5; N_QUERIES=50; QUERY_SIZE=10; N_INIT=100
+
+# ----- Model -----
+class MLP(nn.Module):
+    def __init__(self): 
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(784,128), nn.ReLU(),
+            nn.Linear(128,64),  nn.ReLU(),
+            nn.Linear(64,10)
+        )
+    def forward(self,x): return self.net(x)
+
+# ----- Data ----- (Convert 28×28 grayscale image → tensor, then flatten to length 784 (1D‑MNIST))
+tfm = transforms.Compose([transforms.ToTensor(), transforms.Lambda(lambda x: torch.flatten(x))])
+train = datasets.MNIST("./data", train=True,  download=True, transform=tfm)
+test  = datasets.MNIST("./data", train=False, download=True, transform=tfm)
+test_loader = DataLoader(test, batch_size=BATCH_SIZE)
+
+# Split indices for labeled/unlabeled
+all_idx = np.random.permutation(len(train))
+L = list(all_idx[:N_INIT])                # labeled indices
+U = list(all_idx[N_INIT:])                # unlabeled pool
+
+# ----- Helpers ----- (Builds a Subset of the train data using indices (the current labeled set L)
+def train_on(indices, model, opt, criterion):    
+    loader = DataLoader(Subset(train, indices), batch_size=BATCH_SIZE, shuffle=True)
+    model.train()
+    for _ in range(EPOCHS):
+        for x,y in loader:
+            opt.zero_grad()
+            loss = criterion(model(x), y); loss.backward(); opt.step()
+
+@torch.no_grad()   #Forward pass on unlabeled subset (U) to get softmax probabilities
+def predict_probs(indices, model):
+    loader = DataLoader(Subset(train, indices), batch_size=BATCH_SIZE)
+    model.eval(); out=[]
+    for x,_ in loader: out.append(F.softmax(model(x), dim=1))
+    return torch.cat(out, dim=0)
+
+@torch.no_grad()   #Standard accuracy on the fixed 10k MNIST test set
+def evaluate(model):
+    model.eval(); c=t=0
+    for x,y in test_loader:
+        pred = model(x).argmax(1)
+        t += y.size(0); c += (pred==y).sum().item()
+    return 100.0*c/t
+
+def query_least_confident(U_idx, probs, k):  #Least‑confidence query
+    # take indices in U with lowest max prob
+    conf = probs.max(1).values
+    pick_pos = torch.argsort(conf)[:k].tolist()
+    return [U_idx[i] for i in pick_pos], set(pick_pos)
+
+# ----- Active Learning -----
+model = MLP(); opt = torch.optim.Adam(model.parameters(), lr=LR); crit = nn.CrossEntropyLoss()
+accuracies, x_axis = [], []
+
+print(f"Total training samples: {len(train)}")
+print(f"Initial labeled samples: {len(L)}")
+print(f"Unlabeled pool size: {len(U)}")
+print(f"Test samples: {len(test)}")
+
+for q in range(N_QUERIES):
+    print(f"--- Query {q+1}/{N_QUERIES} ---")
+    print(f"Current labeled set size: {len(L)}")
+
+    train_on(L, model, opt, crit)                 # 1) train
+    probs = predict_probs(U, model)               # 2) score pool
+    new_idx, pos_in_U = query_least_confident(U, probs, QUERY_SIZE)  # 3) query
+
+    L.extend(new_idx)                             # 4) update sets
+    U = [u for i,u in enumerate(U) if i not in pos_in_U]
+
+    acc = evaluate(model)                         # 5) evaluate
+    accuracies.append(acc); x_axis.append(len(L))
+    print(f"Accuracy on test set: {acc:.2f}%\n")
+
+print("Active learning complete!")
+
+# ----- Plot -----
+plt.figure(figsize=(10,6))
+plt.plot(x_axis, accuracies, marker='o'); plt.grid(True)
+plt.title("Active Learning: Model Accuracy vs. Number of Labeled Samples")
+plt.xlabel("Number of Labeled Samples"); plt.ylabel("Accuracy on Test Set (%)"); plt.ylim(0,101)
+plt.show()
